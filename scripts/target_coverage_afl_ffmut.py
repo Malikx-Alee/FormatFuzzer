@@ -53,6 +53,11 @@ Outputs:
     coverage_results/<format>-afl-ffmut/snapshots/snapshot_<seconds>s/{meta.json, summary.txt}
     coverage_results/<format>-afl-ffmut/final/{<format>_target.info, html/, summary.txt, meta.json}
 
+A campaign stops at its first snapshot, with a failure, if files were driven
+through the gcov build and lcov still gives no line count - the reason is
+logged and stored as "lcov_error" in that snapshot's meta.json - rather than
+fuzz for the full duration with nothing measured.
+
 DEFERRED / NOT VERIFIED ON THIS MACHINE: written and code-reviewed on a Mac
 without afl-fuzz/afl-clang-fast installed (only lcov/genhtml/gcov are
 present). Before trusting an unattended 8h run, smoke-test on Linux with
@@ -254,8 +259,13 @@ def find_afl_fuzz(afl_dir: Path) -> Path:
         tc.die(f"afl-fuzz not found at {p}\n"
                f"  Build AFL++ first: cd {afl_dir} && make source-only\n"
                f"  (or pass --afl-dir pointing at a built AFLplusplus checkout)")
-    if not afl_supports_e(p):
+    ok, probe_out = afl_supports_e(p)
+    if not ok:
         tc.die(f"{p} does not support the -e (test-case file extension) flag.\n"
+               f"  (`afl-fuzz -h` was probed for '-e ext'; it printed:\n"
+               f"{probe_out}\n"
+               f"   - a loader error here means the binary itself no longer runs, e.g. a\n"
+               f"   libpython it was linked against is gone; rebuild the same checkout.)\n"
                f"  Without it AFL names its test case '.cur_input' with no extension,\n"
                f"  and targets that dispatch on the filename (wavpack appends '.wav'\n"
                f"  to extensionless paths) never open the file at all - a whole\n"
@@ -266,14 +276,19 @@ def find_afl_fuzz(afl_dir: Path) -> Path:
     return p
 
 
-def afl_supports_e(afl_fuzz_bin: Path) -> bool:
+def afl_supports_e(afl_fuzz_bin: Path) -> Tuple[bool, str]:
     """afl-fuzz -h exits non-zero and prints its usage to stderr; we only
-    care whether "-e ext" appears in it."""
+    care whether "-e ext" appears in it. Returns (supported, what it printed)
+    so a failing probe can show WHY - a binary that cannot even start (missing
+    shared library after a toolchain change) looks identical to one that lacks
+    the flag otherwise."""
     try:
         r = subprocess.run([str(afl_fuzz_bin), "-h"], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return "-e ext" in (r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"      <failed to run: {e}>"
+    out = (r.stdout + r.stderr)
+    head = "\n".join("      " + ln for ln in out.strip().splitlines()[:8]) or "      <no output>"
+    return "-e ext" in out, f"{head}\n      (exit code {r.returncode})"
 
 
 def find_afl_compiler(afl_dir: Path, cc_override: Optional[str], cxx_override: Optional[str]) -> tc.Toolchain:
@@ -463,19 +478,33 @@ def drive_batch(recipe: tc.Recipe, gcov_build: tc.BuildResult, batch_dir: Path, 
 # ---------------------------------------------------------------------------
 
 def capture_lcov(gcov_build: tc.BuildResult, out_info: Path, html_dir: Optional[Path]) -> dict:
+    """Capture the gcov build's counters into out_info and summarize them.
+
+    Returns lines_/functions_ pct, hit and total (all None when nothing could
+    be measured), plus "lcov_negative_counts" - how many hit counts came out
+    negative and were recorded as 0, i.e. not hit (see tc.LCOV_CAPTURE_IGNORE)
+    - and, only when an lcov step failed, "lcov_error" with its first error
+    line. A meta.json that has "lcov_error" next to real numbers means one of
+    several gcov directories could not be captured and is missing from them.
+    """
     empty = {"lines_pct": None, "lines_hit": None, "lines_total": None,
               "functions_pct": None, "functions_hit": None, "functions_total": None}
     partials = []
+    errors: List[str] = []
+    n_negative = 0
     for idx, d in enumerate(gcov_build.gcov_dirs):
         partial = out_info.parent / f"_partial_{idx}.info"
-        tc.run_lcov(["lcov", "--capture", "--directory", str(d), "--base-directory", str(d),
-                     "--output-file", str(partial)],
-                    ["inconsistent", "inconsistent", "gcov", "gcov", "unsupported", "unsupported"],
-                    cache_key="lcov_capture")
+        r = tc.run_lcov(["lcov", "--capture", "--directory", str(d), "--base-directory", str(d),
+                         "--output-file", str(partial)],
+                        tc.LCOV_CAPTURE_IGNORE, cache_key="lcov_capture")
+        output = r.stdout + r.stderr
+        n_negative += len(re.findall(r"WARNING: \(negative\)", output))
         if partial.exists():
             partials.append(partial)
+        else:
+            errors.append(tc.lcov_first_error(output) or f"lcov --capture wrote no trace file for {d}")
     if not partials:
-        return empty
+        return {**empty, "lcov_negative_counts": n_negative, "lcov_error": " | ".join(errors)}
 
     if len(partials) == 1:
         shutil.copy(partials[0], out_info)
@@ -483,7 +512,8 @@ def capture_lcov(gcov_build: tc.BuildResult, out_info: Path, html_dir: Optional[
         add_args = []
         for p in partials:
             add_args += ["--add-tracefile", str(p)]
-        tc.run(["lcov", *add_args, "--output-file", str(out_info)])
+        tc.run_lcov(["lcov", *add_args, "--output-file", str(out_info)],
+                    tc.LCOV_READ_IGNORE, cache_key="lcov_merge", check=True)
     for p in partials:
         p.unlink()
 
@@ -491,26 +521,15 @@ def capture_lcov(gcov_build: tc.BuildResult, out_info: Path, html_dir: Optional[
         tc.run_lcov(["genhtml", str(out_info), "--output-directory", str(html_dir)],
                     ["category", "category"], cache_key="genhtml")
 
-    summary = subprocess.run(["lcov", "--summary", str(out_info)], capture_output=True, text=True)
-    summary_text = summary.stdout + summary.stderr
+    summary_text, stats = tc.lcov_summary(out_info)
     (out_info.parent / "summary.txt").write_text(summary_text)
 
-    # Search the combined stream, not summary.stdout alone: this lcov's
-    # "Summary coverage rate:" block prints to stderr (version/distro
-    # dependent - confirmed different from the lcov this was developed
-    # against, which puts it on stdout), so searching stdout only silently
-    # left every meta.json's lines_pct/functions_pct etc. null despite
-    # summary.txt on disk clearly containing the real numbers.
-    m_lines = re.search(r"lines\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) lines\)", summary_text)
-    m_funcs = re.search(r"functions\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) functions\)", summary_text)
-    return {
-        "lines_pct": float(m_lines.group(1)) if m_lines else None,
-        "lines_hit": int(m_lines.group(2)) if m_lines else None,
-        "lines_total": int(m_lines.group(3)) if m_lines else None,
-        "functions_pct": float(m_funcs.group(1)) if m_funcs else None,
-        "functions_hit": int(m_funcs.group(2)) if m_funcs else None,
-        "functions_total": int(m_funcs.group(3)) if m_funcs else None,
-    }
+    stats["lcov_negative_counts"] = n_negative
+    if "lcov_error" in stats:
+        errors.append(stats["lcov_error"])
+    if errors:
+        stats["lcov_error"] = " | ".join(errors)
+    return stats
 
 
 def parse_fuzzer_stats(instance_dir: Path) -> dict:
@@ -752,9 +771,10 @@ def run_one_format(variant: Variant, fmt: str, args, afl_dir: Path,
     n_driven_total = 0
     n_timeouts_total = 0
     final_meta: dict = {}
+    last_meta: dict = {}
 
     def do_snapshot(elapsed: int, final: bool) -> None:
-        nonlocal n_driven_total, n_timeouts_total, final_meta
+        nonlocal n_driven_total, n_timeouts_total, final_meta, last_meta
         if batch_dir.exists():
             shutil.rmtree(batch_dir)
         n_new = harvest_new_files(afl_instance_dir, seen_ids, batch_dir, recipe.ext)
@@ -786,15 +806,19 @@ def run_one_format(variant: Variant, fmt: str, args, afl_dir: Path,
             "afl": afl_stats,
         }
         (snap_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+        last_meta = meta
         if final:
             final_meta = meta
         tc.log(f"snapshot @ {elapsed}s: {n_driven_total} files driven cumulative, "
                 f"lines {lcov_stats.get('lines_pct')}%, afl execs_done {afl_stats.get('execs_done')}")
+        if lcov_stats.get("lcov_error"):
+            tc.log(f"WARNING: snapshot @ {elapsed}s: lcov reported: {lcov_stats['lcov_error']}")
 
     try:
         start = time.time()
         deadline = start + args.duration
         next_boundary = start + args.snapshot_interval
+        coverage_seen = False
         while True:
             now = time.time()
             if now >= deadline:
@@ -806,6 +830,22 @@ def run_one_format(variant: Variant, fmt: str, args, afl_dir: Path,
                 tc.log(f"afl-fuzz exited early (code {proc.returncode}) - stopping")
                 break
             do_snapshot(int(time.time() - start), final=False)
+            # Stop now if coverage cannot be measured. Files have run through
+            # the gcov build, so a snapshot with no line count means lcov is
+            # failing, and it then fails the same way on every later snapshot:
+            # three campaigns fuzzed their full 8h like that and ended with
+            # nothing but nulls. Armed only until the first number appears, so
+            # a one-off capture failure later in a run costs that one snapshot.
+            if not coverage_seen:
+                if last_meta.get("lines_hit") is not None:
+                    coverage_seen = True
+                elif n_driven_total > n_timeouts_total:
+                    raise RuntimeError(
+                        f"coverage cannot be measured: {n_driven_total - n_timeouts_total} file(s) ran "
+                        f"through the gcov build, but lcov gave no line count "
+                        f"({last_meta.get('lcov_error') or 'no error text captured'}). Stopped after "
+                        f"{last_meta.get('elapsed_seconds')}s instead of fuzzing the full "
+                        f"{args.duration}s unmeasured.")
             next_boundary += args.snapshot_interval
     finally:
         tc.log("stopping afl-fuzz (SIGINT)...")

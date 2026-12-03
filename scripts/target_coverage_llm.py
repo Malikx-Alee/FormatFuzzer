@@ -64,7 +64,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import shutil
 import signal
 import subprocess
@@ -78,7 +77,11 @@ from typing import Callable, List, Optional
 # build_lock must be THE SAME lock object as the one the other scripts take -
 # two independent definitions would still serialize correctly (they lock the
 # same path), but keeping one definition makes that guarantee obvious.
-from target_coverage import build_lock
+# The lcov helpers are shared too: which lcov errors are tolerated, and how the
+# summary is read, must not differ between two scripts whose numbers get
+# compared with each other.
+from target_coverage import (LCOV_CAPTURE_IGNORE, LCOV_READ_IGNORE, build_lock,
+                             lcov_summary, run_lcov)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -687,10 +690,9 @@ def run_format(fmt: str, args, model: str) -> dict:
     partials = []
     for idx, d in enumerate(build_result.gcov_dirs):
         partial = results_dir / f"_partial_{idx}.info"
-        r = run(["lcov", "--capture", "--directory", str(d), "--base-directory", str(d),
-                 "--output-file", str(partial),
-                 "--ignore-errors", "inconsistent,inconsistent,gcov,gcov,unsupported,unsupported"],
-                check=False)
+        r = run_lcov(["lcov", "--capture", "--directory", str(d), "--base-directory", str(d),
+                      "--output-file", str(partial)],
+                     LCOV_CAPTURE_IGNORE, cache_key="lcov_capture")
         if partial.exists():
             partials.append(partial)
     if not partials:
@@ -703,7 +705,8 @@ def run_format(fmt: str, args, model: str) -> dict:
         add_args = []
         for p in partials:
             add_args += ["--add-tracefile", str(p)]
-        run(["lcov", *add_args, "--output-file", str(info_path)])
+        run_lcov(["lcov", *add_args, "--output-file", str(info_path)],
+                 LCOV_READ_IGNORE, cache_key="lcov_merge", check=True)
     for p in partials:
         p.unlink()
 
@@ -711,16 +714,10 @@ def run_format(fmt: str, args, model: str) -> dict:
     run(["genhtml", str(info_path), "--output-directory", str(html_dir),
          "--ignore-errors", "category,category"], check=False)
 
-    summary = subprocess.run(["lcov", "--summary", str(info_path)], capture_output=True, text=True)
-    summary_text = summary.stdout + summary.stderr
+    # lcov_summary() echoes lcov's output itself, so no print() here.
+    summary_text, stats = lcov_summary(info_path)
     (results_dir / "summary.txt").write_text(summary_text)
-    print(summary_text)
 
-    # Search the combined stream, not stdout alone: some lcov builds print the
-    # summary block to stderr, which would otherwise leave every meta.json's
-    # coverage fields null while summary.txt on disk holds the real numbers.
-    m_lines = re.search(r"lines\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) lines\)", summary_text)
-    m_funcs = re.search(r"functions\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) functions\)", summary_text)
     meta = {
         "format": fmt,
         "variant": f"templates_llm/llm_{model}",
@@ -731,12 +728,7 @@ def run_format(fmt: str, args, model: str) -> dict:
         "file_count": args.count,
         "driver_timeouts": n_timeout,
         "timestamp": datetime.now().isoformat(),
-        "lines_pct": float(m_lines.group(1)) if m_lines else None,
-        "lines_hit": int(m_lines.group(2)) if m_lines else None,
-        "lines_total": int(m_lines.group(3)) if m_lines else None,
-        "functions_pct": float(m_funcs.group(1)) if m_funcs else None,
-        "functions_hit": int(m_funcs.group(2)) if m_funcs else None,
-        "functions_total": int(m_funcs.group(3)) if m_funcs else None,
+        **stats,
     }
     (results_dir / "meta.json").write_text(json.dumps(meta, indent=2))
     log(f"done: {results_dir}/ ({info_path.name}, html/, summary.txt, meta.json)")

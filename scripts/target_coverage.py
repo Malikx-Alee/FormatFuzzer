@@ -55,7 +55,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -199,6 +199,67 @@ def run_lcov(cmd: List[str], categories: List[str], cache_key: str, check: bool 
     if check and result.returncode != 0:
         raise RuntimeError(f"command failed (exit {result.returncode}): {' '.join(full_cmd)}")
     return result
+
+
+# lcov 2.x (2.3.1 on Debian 13) stops on coverage-data oddities that lcov 1.x
+# let through with a warning. Two of them have each cost complete 8h campaigns
+# their numbers, so the lcov calls in these scripts tolerate them:
+#
+#   negative      A line's hit count came out below zero. gcov derives some
+#                 counts from others and its counters are not atomic, so a
+#                 target that runs threads can produce one. WavPack 5.9.0
+#                 packs with up to four worker threads by default and does so
+#                 on its seed files alone (with --threads=1 it does not): its
+#                 capture stopped here and wrote no trace file at all.
+#                 Tolerated, lcov records the line with count 0 (not hit) and
+#                 carries on.
+#   inconsistent  "function 'f' is not hit but line N is" (FFmpeg has a
+#                 handful). The capture has always tolerated it, but reading
+#                 the trace file back runs the same check again, so --summary
+#                 and --add-tracefile need the same tolerance or they reject
+#                 the file the capture just wrote.
+#
+# Naming a category twice also silences its message. "negative" is named once
+# on purpose, so every zeroed line stays in the log and can be counted.
+LCOV_CAPTURE_IGNORE = ["inconsistent", "inconsistent", "gcov", "gcov",
+                       "unsupported", "unsupported", "negative"]
+# For lcov commands that read a trace file back: --summary, --add-tracefile.
+LCOV_READ_IGNORE = ["inconsistent", "inconsistent"]
+
+
+def lcov_first_error(output: str) -> Optional[str]:
+    """The first error line in an lcov/geninfo run's output, if there is one."""
+    for line in output.splitlines():
+        if "ERROR" in line:
+            return line.strip()[:400]
+    return None
+
+
+def lcov_summary(info_path: Path) -> Tuple[str, dict]:
+    """Run `lcov --summary` on a trace file and parse the totals out of it.
+
+    Returns (lcov's raw output, stats). stats always holds lines_pct,
+    lines_hit, lines_total and the three functions_ counterparts. They are all
+    None when lcov printed no line rate, and stats["lcov_error"] then says why.
+    """
+    r = run_lcov(["lcov", "--summary", str(info_path)], LCOV_READ_IGNORE, cache_key="lcov_summary")
+    # Search the combined stream, not stdout alone: some lcov builds print the
+    # summary block to stderr, which would otherwise leave every meta.json's
+    # coverage fields null while summary.txt on disk holds the real numbers.
+    text = r.stdout + r.stderr
+    m_lines = re.search(r"lines\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) lines\)", text)
+    m_funcs = re.search(r"functions\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) functions\)", text)
+    stats = {
+        "lines_pct": float(m_lines.group(1)) if m_lines else None,
+        "lines_hit": int(m_lines.group(2)) if m_lines else None,
+        "lines_total": int(m_lines.group(3)) if m_lines else None,
+        "functions_pct": float(m_funcs.group(1)) if m_funcs else None,
+        "functions_hit": int(m_funcs.group(2)) if m_funcs else None,
+        "functions_total": int(m_funcs.group(3)) if m_funcs else None,
+    }
+    if not m_lines:
+        stats["lcov_error"] = lcov_first_error(text) or "lcov --summary printed no line coverage rate"
+    return text, stats
 
 
 def download(url: str, dest: Path) -> None:
@@ -812,8 +873,7 @@ def run_format(fmt: str, args) -> dict:
         partial = results_dir / f"_partial_{idx}.info"
         r = run_lcov(["lcov", "--capture", "--directory", str(d), "--base-directory", str(d),
                       "--output-file", str(partial)],
-                     ["inconsistent", "inconsistent", "gcov", "gcov", "unsupported", "unsupported"],
-                     cache_key="lcov_capture")
+                     LCOV_CAPTURE_IGNORE, cache_key="lcov_capture")
         if partial.exists():
             partials.append(partial)
     if not partials:
@@ -826,7 +886,8 @@ def run_format(fmt: str, args) -> dict:
         add_args = []
         for p in partials:
             add_args += ["--add-tracefile", str(p)]
-        run(["lcov", *add_args, "--output-file", str(info_path)])
+        run_lcov(["lcov", *add_args, "--output-file", str(info_path)],
+                 LCOV_READ_IGNORE, cache_key="lcov_merge", check=True)
     for p in partials:
         p.unlink()
 
@@ -834,16 +895,10 @@ def run_format(fmt: str, args) -> dict:
     run_lcov(["genhtml", str(info_path), "--output-directory", str(html_dir)],
              ["category", "category"], cache_key="genhtml")
 
-    summary = subprocess.run(["lcov", "--summary", str(info_path)], capture_output=True, text=True)
-    summary_text = summary.stdout + summary.stderr
+    # lcov_summary() echoes lcov's output itself, so no print() here.
+    summary_text, stats = lcov_summary(info_path)
     (results_dir / "summary.txt").write_text(summary_text)
-    print(summary_text)
 
-    # Search the combined stream, not stdout alone: some lcov builds print the
-    # summary block to stderr, which would otherwise leave every meta.json's
-    # coverage fields null while summary.txt on disk holds the real numbers.
-    m_lines = re.search(r"lines\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) lines\)", summary_text)
-    m_funcs = re.search(r"functions\.+:\s*([\d.]+)%\s*\((\d+) of (\d+) functions\)", summary_text)
     meta = {
         "format": fmt,
         "target_label": recipe.label,
@@ -851,12 +906,7 @@ def run_format(fmt: str, args) -> dict:
         "file_count": args.count,
         "driver_timeouts": n_timeout,
         "timestamp": datetime.now().isoformat(),
-        "lines_pct": float(m_lines.group(1)) if m_lines else None,
-        "lines_hit": int(m_lines.group(2)) if m_lines else None,
-        "lines_total": int(m_lines.group(3)) if m_lines else None,
-        "functions_pct": float(m_funcs.group(1)) if m_funcs else None,
-        "functions_hit": int(m_funcs.group(2)) if m_funcs else None,
-        "functions_total": int(m_funcs.group(3)) if m_funcs else None,
+        **stats,
     }
     (results_dir / "meta.json").write_text(json.dumps(meta, indent=2))
     log(f"done: {results_dir}/ ({info_path.name}, html/, summary.txt, meta.json)")
